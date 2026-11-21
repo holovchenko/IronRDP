@@ -1848,6 +1848,18 @@ pub fn encode_send_data_request<T: Encode>(
     Ok(written)
 }
 
+/// Device scale factor (MS-RDPBCGR 2.2.1.3.2): 100, 140 or 180 for a desktop scale factor in percent.
+///
+/// Must stay in step with `ironrdp_displaycontrol::pdu::DeviceScaleFactor::for_desktop_scale`.
+// TESSERA PATCH (see rdp/ironrdp-fork.md in Tessera): added so the client derives the value like mstsc.
+fn device_scale_factor(desktop_scale_factor: u32) -> u32 {
+    match desktop_scale_factor {
+        180.. => 180,
+        140..=179 => 140,
+        _ => 100,
+    }
+}
+
 #[expect(single_use_lifetimes)] // anonymous lifetimes in `impl Trait` are unstable
 fn create_gcc_blocks<'a>(
     config: &Config,
@@ -1942,8 +1954,9 @@ fn create_gcc_blocks<'a>(
                     Some(MonitorOrientation::Portrait.as_u16())
                 },
                 desktop_scale_factor: Some(config.desktop_scale_factor),
+                // TESSERA PATCH (see rdp/ironrdp-fork.md in Tessera): derive the device scale factor like mstsc instead of a fixed 100.
                 device_scale_factor: if config.desktop_scale_factor >= 100 && config.desktop_scale_factor <= 500 {
-                    Some(100)
+                    Some(device_scale_factor(config.desktop_scale_factor))
                 } else {
                     Some(0)
                 },
@@ -2473,6 +2486,40 @@ mod tests {
             .early_capability_flags
             .expect("early caps are always written");
         assert!(!early_capability_flags.contains(gcc::ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL));
+    }
+
+    #[test]
+    fn device_scale_factor_follows_desktop_scale_factor() {
+        for (desktop_scale_factor, expected) in [
+            (100, 100),
+            (125, 100),
+            (150, 140),
+            (175, 140),
+            (200, 180),
+            (500, 180),
+            (0, 0),
+            (501, 0),
+        ] {
+            let mut config = test_config(false);
+            config.desktop_scale_factor = desktop_scale_factor;
+            let blocks = create_gcc_blocks(
+                &config,
+                None,
+                nego::SecurityProtocol::HYBRID_EX,
+                false,
+                core::iter::empty(),
+            )
+            .expect("valid GCC blocks");
+            assert_eq!(
+                blocks.core.optional_data.device_scale_factor,
+                Some(expected),
+                "desktop scale factor {desktop_scale_factor}"
+            );
+            assert_eq!(
+                blocks.core.optional_data.desktop_scale_factor,
+                Some(desktop_scale_factor)
+            );
+        }
     }
 
     /// The exact bytes captured from the failing connection (see

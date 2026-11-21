@@ -217,3 +217,33 @@ fn client_process_rejects_trailing_bytes_after_caps() {
     );
     assert!(!client.ready());
 }
+
+#[test]
+fn device_scale_factor_for_desktop_scale_uses_the_140_and_180_thresholds() {
+    let inputs = [0, 100, 101, 139, 140, 150, 179, 180, 200, 250, 500, u32::MAX];
+    let expected = [100, 100, 100, 100, 140, 140, 140, 180, 180, 180, 180, 180];
+
+    let actual: Vec<u32> = inputs
+        .iter()
+        .map(|&desktop_scale| pdu::DeviceScaleFactor::for_desktop_scale(desktop_scale).value())
+        .collect();
+
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn single_primary_monitor_derives_device_scale_from_desktop_scale() {
+    for (desktop_scale, expected) in [
+        (100, pdu::DeviceScaleFactor::Scale100Percent),
+        (150, pdu::DeviceScaleFactor::Scale140Percent),
+        (200, pdu::DeviceScaleFactor::Scale180Percent),
+    ] {
+        let layout =
+            pdu::DisplayControlMonitorLayout::new_single_primary_monitor(1920, 1080, Some(desktop_scale), None)
+                .unwrap();
+        assert_eq!(layout.monitors()[0].device_scale_factor(), Some(expected));
+    }
+
+    let layout = pdu::DisplayControlMonitorLayout::new_single_primary_monitor(1920, 1080, None, None).unwrap();
+    assert_eq!(layout.monitors()[0].device_scale_factor(), None);
+}

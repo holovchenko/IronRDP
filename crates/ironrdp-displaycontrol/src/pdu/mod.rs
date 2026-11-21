@@ -278,7 +278,8 @@ impl DisplayControlMonitorLayout {
         let entry = if let Some(scale_factor) = scale_factor {
             entry
                 .with_desktop_scale_factor(scale_factor)?
-                .with_device_scale_factor(DeviceScaleFactor::Scale100Percent)
+                // TESSERA PATCH (see rdp/ironrdp-fork.md in Tessera): derive the device scale factor like mstsc instead of a fixed 100.
+                .with_device_scale_factor(DeviceScaleFactor::for_desktop_scale(scale_factor))
         } else {
             entry
         };
@@ -707,6 +708,21 @@ pub enum DeviceScaleFactor {
 }
 
 impl DeviceScaleFactor {
+    /// Picks the device scale factor for a desktop scale factor (percent).
+    ///
+    /// MS-RDPBCGR 2.2.1.3.2 / MS-RDPEDISP 2.2.2.2.1 allow only 100, 140 or 180:
+    /// 180 for desktop scales of 180 and above, 140 for 140..=179, otherwise 100.
+    ///
+    /// Must stay in step with `device_scale_factor` in `ironrdp-connector`'s `connection.rs`.
+    // TESSERA PATCH (see rdp/ironrdp-fork.md in Tessera): added so the client derives the value like mstsc.
+    pub fn for_desktop_scale(desktop_scale: u32) -> Self {
+        match desktop_scale {
+            180.. => Self::Scale180Percent,
+            140..=179 => Self::Scale140Percent,
+            _ => Self::Scale100Percent,
+        }
+    }
+
     pub fn value(&self) -> u32 {
         match self {
             Self::Scale100Percent => 100,
