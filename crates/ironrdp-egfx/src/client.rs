@@ -59,7 +59,7 @@ use std::collections::btree_map::Entry;
 use ironrdp_core::{Decode as _, ReadCursor, impl_as_any};
 use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor};
 use ironrdp_graphics::clearcodec::ClearCodecDecoder;
-use ironrdp_graphics::progressive::{ProgressiveDecoder, TILE_BYTES_PER_PIXEL, TILE_DIM};
+use ironrdp_graphics::progressive::{ProgressiveDecoder, TILE_BYTES_PER_PIXEL, TILE_DIM, TilePass};
 use ironrdp_graphics::rdp6::BitmapStreamDecoder;
 use ironrdp_graphics::zgfx;
 use ironrdp_pdu::geometry::ExclusiveRectangle;
@@ -283,6 +283,44 @@ pub enum DecodedCodec {
     Progressive,
 }
 
+/// Tiles decoded per Progressive pass kind by one `WireToSurface2` PDU.
+///
+/// Counts the decoded tiles delivered for compositing: see
+/// [`GraphicsPipelineHandler::on_progressive_passes`] for what is left out.
+///
+/// TESSERA PATCH (see rdp/ironrdp-fork.md in Tessera): reported through
+/// [`GraphicsPipelineHandler::on_progressive_passes`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProgressivePasses {
+    /// `TILE_SIMPLE` tiles (always lossless).
+    pub simple: u32,
+    /// `TILE_FIRST` tiles at quality `0xFF`.
+    pub first_final: u32,
+    /// `TILE_FIRST` tiles below quality `0xFF`.
+    pub first_partial: u32,
+    /// `TILE_UPGRADE` tiles reaching quality `0xFF`.
+    pub upgrade_final: u32,
+    /// `TILE_UPGRADE` tiles still below quality `0xFF`.
+    pub upgrade_partial: u32,
+}
+
+impl ProgressivePasses {
+    fn add(&mut self, pass: TilePass) {
+        let counter = match pass {
+            TilePass::Simple => &mut self.simple,
+            TilePass::First { .. } if pass.is_final() => &mut self.first_final,
+            TilePass::First { .. } => &mut self.first_partial,
+            TilePass::Upgrade { .. } if pass.is_final() => &mut self.upgrade_final,
+            TilePass::Upgrade { .. } => &mut self.upgrade_partial,
+        };
+        *counter = counter.saturating_add(1);
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// What one `WireToSurface1`/`WireToSurface2` PDU cost the client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodecProcessed {
@@ -373,6 +411,21 @@ pub trait GraphicsPipelineHandler: Send {
     /// WireToSurface1 update" log line (the drop count is a private field) show it.
     /// Never called when handling returns `Err`.
     fn on_codec_processed(&mut self, _info: &CodecProcessed) {}
+
+    /// Called once per successfully decoded `WireToSurface2` PDU that decoded at least one tile
+    ///
+    /// Reports how many tiles the PDU decoded per Progressive pass kind. Fires after the
+    /// PDU's tiles were composited and delivered through
+    /// [`GraphicsPipelineHandler::on_bitmap_updated`], and before
+    /// [`GraphicsPipelineHandler::on_codec_processed`] for the same PDU. Tiles repainted only
+    /// for clip coverage, upgrades skipped for lack of a first pass, and PDUs whose decode
+    /// failed are not counted; a PDU with nothing to count produces no call. The count is of
+    /// decoded tiles delivered for compositing, so a tile decoded but intersecting none of
+    /// its REGION's rectangles is not counted either, and a tile repeated within one REGION
+    /// is counted once, with its last pass.
+    ///
+    /// TESSERA PATCH (see rdp/ironrdp-fork.md in Tessera): observation only.
+    fn on_progressive_passes(&mut self, _surface_id: u16, _passes: &ProgressivePasses) {}
 
     /// Called when a logical frame is complete
     ///
@@ -1244,6 +1297,12 @@ impl GraphicsPipelineClient {
             }
         };
 
+        // TESSERA PATCH (see rdp/ironrdp-fork.md in Tessera): count before the loop consumes the tiles.
+        let mut passes = ProgressivePasses::default();
+        for pass in tiles.iter().filter_map(|tile| tile.pass) {
+            passes.add(pass);
+        }
+
         for tile in tiles {
             let tile_left = tile.x_idx.saturating_mul(TILE_DIM);
             let tile_top = tile.y_idx.saturating_mul(TILE_DIM);
@@ -1310,6 +1369,11 @@ impl GraphicsPipelineClient {
                 }
                 emit_update(destination_rectangle, data);
             }
+        }
+
+        // TESSERA PATCH (see rdp/ironrdp-fork.md in Tessera): report after compositing.
+        if !passes.is_empty() {
+            self.handler.on_progressive_passes(pdu.surface_id, &passes);
         }
 
         Ok(())
@@ -2775,6 +2839,24 @@ mod tests {
         encode_progressive_stream(&blocks).unwrap()
     }
 
+    /// First-pass encoding of an all-zero lossless component, as the tile builders embed it.
+    fn zero_component_data() -> Vec<u8> {
+        use ironrdp_graphics::progressive::{COEFFICIENTS_PER_COMPONENT, encode_first_pass};
+        use ironrdp_pdu::codecs::rfx::progressive::ComponentCodecQuant;
+
+        let mut component = [0i16; COEFFICIENTS_PER_COMPONENT];
+        let mut component_data = [0u8; 8192];
+        let component_len = encode_first_pass(
+            &mut component,
+            &mut component_data,
+            &ComponentCodecQuant::LOSSLESS,
+            &ComponentCodecQuant::LOSSLESS,
+            false,
+        )
+        .unwrap();
+        component_data[..component_len].to_vec()
+    }
+
     fn progressive_tile_stream(tile_x: u16, tile_y: u16, rect_width: u16, rect_height: u16) -> Vec<u8> {
         progressive_tile_stream_with_context(tile_x, tile_y, rect_width, rect_height, true)
     }
@@ -2786,7 +2868,6 @@ mod tests {
         rect_height: u16,
         with_context: bool,
     ) -> Vec<u8> {
-        use ironrdp_graphics::progressive::{COEFFICIENTS_PER_COMPONENT, encode_first_pass};
         use ironrdp_pdu::codecs::rfx::RfxRectangle;
         use ironrdp_pdu::codecs::rfx::progressive::{
             ComponentCodecQuant, ProgressiveBlock, ProgressiveContextPdu, ProgressiveFrameBeginPdu,
@@ -2795,17 +2876,8 @@ mod tests {
         };
 
         let base_quant = ComponentCodecQuant::LOSSLESS;
-        let mut component = [0i16; COEFFICIENTS_PER_COMPONENT];
-        let mut component_data = [0u8; 8192];
-        let component_len = encode_first_pass(
-            &mut component,
-            &mut component_data,
-            &base_quant,
-            &ComponentCodecQuant::LOSSLESS,
-            false,
-        )
-        .unwrap();
-        let component_data = &component_data[..component_len];
+        let component_data = zero_component_data();
+        let component_data = component_data.as_slice();
 
         let mut blocks = Vec::new();
         if with_context {
@@ -3867,5 +3939,249 @@ mod tests {
             "region B must be drawn from its absolute origin (100, 104); \
              a destRect-relative reading would take (28, 32) instead (issue #2042)"
         );
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum PassEvent {
+        Passes(u16, ProgressivePasses),
+        CodecProcessed,
+    }
+
+    struct PassRecorder {
+        events: Arc<Mutex<Vec<PassEvent>>>,
+    }
+    impl GraphicsPipelineHandler for PassRecorder {
+        fn on_progressive_passes(&mut self, surface_id: u16, passes: &ProgressivePasses) {
+            self.events
+                .lock()
+                .expect("events lock")
+                .push(PassEvent::Passes(surface_id, *passes));
+        }
+        fn on_codec_processed(&mut self, _info: &CodecProcessed) {
+            self.events.lock().expect("events lock").push(PassEvent::CodecProcessed);
+        }
+    }
+
+    fn pass_recording_client() -> (GraphicsPipelineClient, Arc<Mutex<Vec<PassEvent>>>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut client = GraphicsPipelineClient::new(
+            Box::new(PassRecorder {
+                events: Arc::clone(&events),
+            }),
+            None,
+        );
+        client
+            .handle_pdu(GfxPdu::ResetGraphics(crate::pdu::ResetGraphicsPdu {
+                width: 256,
+                height: 64,
+                monitors: vec![],
+            }))
+            .unwrap();
+        client
+            .handle_pdu(GfxPdu::CreateSurface(crate::pdu::CreateSurfacePdu {
+                surface_id: 1,
+                width: 256,
+                height: 64,
+                pixel_format: PixelFormat::XRgb,
+            }))
+            .unwrap();
+        (client, events)
+    }
+
+    /// Kinds of tile a pass-counting stream can carry; every tile sits in row 0.
+    #[derive(Clone, Copy)]
+    enum PassTile {
+        Simple(u16),
+        First(u16, u8),
+        Upgrade(u16, u8),
+    }
+
+    /// One REGION over `rect_width` pixels of row 0 holding `tiles`, with a 2-entry progressive
+    /// quant table so `First`/`Upgrade` qualities 0 and 1 resolve (0xFF always does).
+    fn pass_stream(rect_width: u16, tiles: &[PassTile]) -> Vec<u8> {
+        use ironrdp_pdu::codecs::rfx::RfxRectangle;
+        use ironrdp_pdu::codecs::rfx::progressive::{
+            ComponentCodecQuant, ProgressiveBlock, ProgressiveCodecQuant, ProgressiveContextPdu,
+            ProgressiveFrameBeginPdu, ProgressiveFrameEndPdu, ProgressiveRegion, ProgressiveSyncPdu, ProgressiveTile,
+            TileFirst, TileSimple, TileUpgrade, encode_progressive_stream,
+        };
+
+        let base_quant = ComponentCodecQuant::LOSSLESS;
+        let data = zero_component_data();
+        let data = data.as_slice();
+
+        let tiles = tiles
+            .iter()
+            .map(|tile| match *tile {
+                PassTile::Simple(x_idx) => ProgressiveTile::Simple(TileSimple {
+                    quant_idx_y: 0,
+                    quant_idx_cb: 0,
+                    quant_idx_cr: 0,
+                    x_idx,
+                    y_idx: 0,
+                    flags: 0,
+                    y_data: data,
+                    cb_data: data,
+                    cr_data: data,
+                    tail_data: &[],
+                }),
+                PassTile::First(x_idx, quality) => ProgressiveTile::First(TileFirst {
+                    quant_idx_y: 0,
+                    quant_idx_cb: 0,
+                    quant_idx_cr: 0,
+                    x_idx,
+                    y_idx: 0,
+                    flags: 0,
+                    quality,
+                    y_data: data,
+                    cb_data: data,
+                    cr_data: data,
+                    tail_data: &[],
+                }),
+                PassTile::Upgrade(x_idx, quality) => ProgressiveTile::Upgrade(TileUpgrade {
+                    quant_idx_y: 0,
+                    quant_idx_cb: 0,
+                    quant_idx_cr: 0,
+                    x_idx,
+                    y_idx: 0,
+                    quality,
+                    y_srl_data: &[],
+                    y_raw_data: &[],
+                    cb_srl_data: &[],
+                    cb_raw_data: &[],
+                    cr_srl_data: &[],
+                    cr_raw_data: &[],
+                }),
+            })
+            .collect();
+        let lossless_quant = |quality| ProgressiveCodecQuant {
+            quality,
+            y_quant: ComponentCodecQuant::LOSSLESS,
+            cb_quant: ComponentCodecQuant::LOSSLESS,
+            cr_quant: ComponentCodecQuant::LOSSLESS,
+        };
+
+        encode_progressive_stream(&[
+            ProgressiveBlock::Sync(ProgressiveSyncPdu),
+            ProgressiveBlock::Context(ProgressiveContextPdu {
+                context_id: 0,
+                tile_size: 0x0040,
+                flags: 0,
+            }),
+            ProgressiveBlock::FrameBegin(ProgressiveFrameBeginPdu {
+                frame_index: 0,
+                region_count: 1,
+            }),
+            ProgressiveBlock::Region(ProgressiveRegion {
+                tile_size: 0x40,
+                rects: vec![RfxRectangle {
+                    x: 0,
+                    y: 0,
+                    width: rect_width,
+                    height: 64,
+                }],
+                quant_vals: vec![base_quant],
+                quant_prog_vals: vec![lossless_quant(0), lossless_quant(1)],
+                flags: 0,
+                tiles,
+            }),
+            ProgressiveBlock::FrameEnd(ProgressiveFrameEndPdu),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn wire_to_surface2_reports_pass_counts_once_per_pdu() {
+        let (mut client, events) = pass_recording_client();
+
+        wire_progressive(
+            &mut client,
+            pass_stream(
+                256,
+                &[PassTile::First(0, 0), PassTile::First(1, 1), PassTile::First(2, 0xFF)],
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            *events.lock().expect("events lock"),
+            vec![
+                PassEvent::Passes(
+                    1,
+                    ProgressivePasses {
+                        first_final: 1,
+                        first_partial: 2,
+                        ..ProgressivePasses::default()
+                    }
+                ),
+                PassEvent::CodecProcessed,
+            ],
+            "counts fire once, before on_codec_processed"
+        );
+        events.lock().expect("events lock").clear();
+
+        wire_progressive(
+            &mut client,
+            pass_stream(
+                256,
+                &[
+                    PassTile::Upgrade(0, 0xFF),
+                    PassTile::Upgrade(1, 1),
+                    PassTile::Simple(3),
+                    PassTile::Upgrade(2, 0xFF),
+                ],
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            *events.lock().expect("events lock"),
+            vec![
+                PassEvent::Passes(
+                    1,
+                    ProgressivePasses {
+                        simple: 1,
+                        upgrade_final: 2,
+                        upgrade_partial: 1,
+                        ..ProgressivePasses::default()
+                    }
+                ),
+                PassEvent::CodecProcessed,
+            ]
+        );
+    }
+
+    #[test]
+    fn wire_to_surface2_reports_no_passes_when_a_later_tile_fails() {
+        let (mut client, events) = pass_recording_client();
+
+        // Tile 0 decodes, tile 9 is outside the 4-tile-wide surface.
+        wire_progressive(
+            &mut client,
+            pass_stream(256, &[PassTile::Simple(0), PassTile::Simple(9)]),
+        )
+        .unwrap();
+
+        assert_eq!(*events.lock().expect("events lock"), vec![PassEvent::CodecProcessed]);
+    }
+
+    #[test]
+    fn wire_to_surface2_reports_no_passes_for_a_skipped_upgrade() {
+        let (mut client, events) = pass_recording_client();
+
+        wire_progressive(&mut client, pass_stream(256, &[PassTile::Upgrade(0, 0xFF)])).unwrap();
+
+        assert_eq!(*events.lock().expect("events lock"), vec![PassEvent::CodecProcessed]);
+    }
+
+    #[test]
+    fn wire_to_surface2_does_not_count_clip_coverage_repaints() {
+        let (mut client, events) = pass_recording_client();
+
+        start_frame(&mut client, 1);
+        wire_progressive(&mut client, pass_stream(256, &[PassTile::First(0, 0)])).unwrap();
+        events.lock().expect("events lock").clear();
+        // Tile 0 was decoded by the previous payload of this frame; this REGION only repaints it.
+        wire_progressive(&mut client, pass_stream(64, &[])).unwrap();
+
+        assert_eq!(*events.lock().expect("events lock"), vec![PassEvent::CodecProcessed]);
     }
 }

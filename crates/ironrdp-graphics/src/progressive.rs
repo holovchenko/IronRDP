@@ -1192,6 +1192,36 @@ impl SurfaceTiles {
 // Progressive decoder (EGFX integration)
 // ---------------------------------------------------------------------------
 
+/// Reserved `quality` value meaning full quality.
+///
+/// TESSERA PATCH (see rdp/ironrdp-fork.md in Tessera): hoisted from `progressive_quant_for` so
+/// `TilePass::is_final` shares it.
+const FULL_QUALITY: u8 = 0xFF;
+
+/// Which Progressive pass kind decoded a tile.
+///
+/// TESSERA PATCH (see rdp/ironrdp-fork.md in Tessera): lets the EGFX handler count decoded
+/// tiles per pass kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TilePass {
+    /// `TILE_SIMPLE`: a lossless single-pass tile.
+    Simple,
+    /// `TILE_FIRST` at the given quality.
+    First { quality: u8 },
+    /// `TILE_UPGRADE` to the given quality.
+    Upgrade { quality: u8 },
+}
+
+impl TilePass {
+    /// Whether the tile is at full quality after this pass.
+    pub fn is_final(self) -> bool {
+        match self {
+            Self::Simple => true,
+            Self::First { quality } | Self::Upgrade { quality } => quality == FULL_QUALITY,
+        }
+    }
+}
+
 /// Decoded tile pixel data for compositing onto a surface.
 pub struct DecodedTile {
     /// Tile grid X coordinate (tile column).
@@ -1203,6 +1233,16 @@ pub struct DecodedTile {
     /// Surface-relative rectangles where this tile is visible, clipped to the
     /// Progressive REGION and surface bounds.
     pub update_rectangles: Vec<ExclusiveRectangle>,
+    /// Pass that decoded this tile, or `None` for a clip-coverage repaint of a tile decoded by
+    /// an earlier REGION or payload of the same frame (its pixels are refilled from surface
+    /// state; this call did not decode it, so counting it would double-count).
+    ///
+    /// Only tiles delivered here carry a pass: a tile decoded but not intersecting any REGION
+    /// rectangle is not delivered, and a tile key repeated within one REGION is delivered once,
+    /// with its last pass.
+    ///
+    /// TESSERA PATCH (see rdp/ironrdp-fork.md in Tessera): feeds the per-PDU pass counts.
+    pub pass: Option<TilePass>,
 }
 
 /// Per-axis cap on surface dimensions, in pixels.
@@ -1615,6 +1655,8 @@ impl ProgressiveDecoder {
                         y_idx,
                         pixels: Vec::new(),
                         update_rectangles,
+                        // TESSERA PATCH (see rdp/ironrdp-fork.md in Tessera): not decoded by this call.
+                        pass: None,
                     });
                 }
             }
@@ -1682,8 +1724,6 @@ fn progressive_quant_for(
     quality: u8,
     prog_quant_vals: &[ProgressiveCodecQuant],
 ) -> Result<ProgressiveCodecQuant, ProgressiveDecodeError> {
-    const FULL_QUALITY: u8 = 0xFF;
-
     if quality == FULL_QUALITY {
         return Ok(ProgressiveCodecQuant {
             quality,
@@ -1717,6 +1757,8 @@ enum TileOutput {
     Decoded {
         state: Box<TileState>,
         pixels: Vec<u8>,
+        // TESSERA PATCH (see rdp/ironrdp-fork.md in Tessera): carried into `DecodedTile::pass`.
+        pass: TilePass,
     },
 }
 
@@ -1822,10 +1864,11 @@ fn has_repeated_tile(tiles: &[ironrdp_pdu::codecs::rfx::progressive::Progressive
     !tiles.iter().all(|tile| seen.insert(tile_key(tile)))
 }
 
-fn reconstructed(state: Box<TileState>) -> TileOutput {
+// TESSERA PATCH (see rdp/ironrdp-fork.md in Tessera): `pass` rides along into `DecodedTile::pass`.
+fn reconstructed(state: Box<TileState>, pass: TilePass) -> TileOutput {
     let mut pixels = vec![0u8; TILE_PIXEL_BYTES];
     state.reconstruct_to_rgba(&mut pixels);
-    TileOutput::Decoded { state, pixels }
+    TileOutput::Decoded { state, pixels, pass }
 }
 
 /// Fill the pixels of tiles repainted only for clip coverage from their current surface state.
@@ -1903,6 +1946,8 @@ fn decode_first_tile(
             table_len: params.quant_vals.len(),
         });
     }
+    // TESSERA PATCH (see rdp/ironrdp-fork.md in Tessera): the pass kind, taken before `quality` is shadowed.
+    let pass = quality.map_or(TilePass::Simple, |quality| TilePass::First { quality });
     let (prog, quality) = match quality {
         // TILE_SIMPLE: lossless progressive quant, full quality.
         None => ([ComponentCodecQuant::LOSSLESS; 3], 0xFF),
@@ -1927,7 +1972,7 @@ fn decode_first_tile(
             use_reduce_extrapolate: params.use_reduce_extrapolate,
         },
     )?;
-    Ok(reconstructed(state))
+    Ok(reconstructed(state, pass))
 }
 
 /// Decode one REGION tile without touching decoder state. `decode_first_with_difference`
@@ -1978,7 +2023,8 @@ fn decode_tile(
                 [pq.y_quant, pq.cb_quant, pq.cr_quant],
                 t.quality,
             )?;
-            Ok(reconstructed(state))
+            // TESSERA PATCH (see rdp/ironrdp-fork.md in Tessera): tag the upgrade pass.
+            Ok(reconstructed(state, TilePass::Upgrade { quality: t.quality }))
         }
     }
 }
@@ -2000,7 +2046,8 @@ fn commit_tile(
             surface.get_or_create(x_idx, y_idx);
             Ok(())
         }
-        Ok(TileOutput::Decoded { state, pixels }) => {
+        // TESSERA PATCH (see rdp/ironrdp-fork.md in Tessera): `pass` is copied into the `DecodedTile`.
+        Ok(TileOutput::Decoded { state, pixels, pass }) => {
             references.insert((surface_id, x_idx, y_idx), state.coefficients);
             surface.replace(x_idx, y_idx, state);
             frame_tiles.insert((x_idx, y_idx));
@@ -2011,6 +2058,8 @@ fn commit_tile(
                     y_idx,
                     pixels,
                     update_rectangles: Vec::new(),
+                    // TESSERA PATCH (see rdp/ironrdp-fork.md in Tessera): decoded by this call.
+                    pass: Some(pass),
                 },
             );
             Ok(())
@@ -3994,6 +4043,16 @@ mod tests {
         flags: u8,
         data: &'a [u8],
     ) -> ironrdp_pdu::codecs::rfx::progressive::ProgressiveTile<'a> {
+        first_tile_at_quality(x_idx, y_idx, quality, flags, data)
+    }
+
+    fn first_tile_at_quality<'a>(
+        x_idx: u16,
+        y_idx: u16,
+        quality: u8,
+        flags: u8,
+        data: &'a [u8],
+    ) -> ironrdp_pdu::codecs::rfx::progressive::ProgressiveTile<'a> {
         ironrdp_pdu::codecs::rfx::progressive::ProgressiveTile::First(
             ironrdp_pdu::codecs::rfx::progressive::TileFirst {
                 quant_idx_y: 0,
@@ -4035,6 +4094,16 @@ mod tests {
         srl: &'a [u8],
         raw: &'a [u8],
     ) -> ironrdp_pdu::codecs::rfx::progressive::ProgressiveTile<'a> {
+        upgrade_tile_at_quality(x_idx, y_idx, 1, srl, raw)
+    }
+
+    fn upgrade_tile_at_quality<'a>(
+        x_idx: u16,
+        y_idx: u16,
+        quality: u8,
+        srl: &'a [u8],
+        raw: &'a [u8],
+    ) -> ironrdp_pdu::codecs::rfx::progressive::ProgressiveTile<'a> {
         ironrdp_pdu::codecs::rfx::progressive::ProgressiveTile::Upgrade(
             ironrdp_pdu::codecs::rfx::progressive::TileUpgrade {
                 quant_idx_y: 0,
@@ -4042,7 +4111,7 @@ mod tests {
                 quant_idx_cr: 0,
                 x_idx,
                 y_idx,
-                quality: 1,
+                quality,
                 y_srl_data: srl,
                 y_raw_data: raw,
                 cb_srl_data: srl,
@@ -5158,5 +5227,261 @@ mod tests {
         decoder.end_frame();
 
         assert!(resized.is_empty());
+    }
+
+    fn whole_shared_rect() -> Vec<ironrdp_pdu::codecs::rfx::RfxRectangle> {
+        vec![rect(0, 0, SHARED_WIDTH, SHARED_HEIGHT)]
+    }
+
+    #[test]
+    fn tile_pass_is_final_only_for_simple_and_full_quality() {
+        assert!(TilePass::Simple.is_final());
+        assert!(TilePass::First { quality: 0xFF }.is_final());
+        assert!(TilePass::Upgrade { quality: 0xFF }.is_final());
+        assert!(!TilePass::First { quality: 0 }.is_final());
+        assert!(!TilePass::First { quality: 0xFE }.is_final());
+        assert!(!TilePass::Upgrade { quality: 1 }.is_final());
+        assert!(!TilePass::Upgrade { quality: 0xFE }.is_final());
+    }
+
+    #[test]
+    fn decoded_simple_tile_reports_simple_pass() {
+        let stream = simple_tile_stream(0, [1, 2, 3], true);
+        let tiles = ProgressiveDecoder::new()
+            .decode_bitmap(1, 1, 64, 64, &stream)
+            .expect("simple tile decodes");
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].pass, Some(TilePass::Simple));
+    }
+
+    #[test]
+    fn decoded_first_tile_reports_its_quality() {
+        let data = fixture_component(0, 0, 0);
+        let mut decoder = ProgressiveDecoder::new();
+        let partial = decode_shared_payload(
+            &mut decoder,
+            1,
+            SHARED_WIDTH,
+            true,
+            whole_shared_rect(),
+            vec![first_tile(0, 0, 0, &data)],
+        );
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].pass, Some(TilePass::First { quality: 0 }));
+
+        let full = decode_shared_payload(
+            &mut decoder,
+            1,
+            SHARED_WIDTH,
+            false,
+            whole_shared_rect(),
+            vec![first_tile_at_quality(1, 0, 0xFF, 0, &data)],
+        );
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].pass, Some(TilePass::First { quality: 0xFF }));
+    }
+
+    #[test]
+    fn decoded_upgrade_tile_reports_its_quality() {
+        let data = fixture_component(0, 0, 0);
+        let raw = [0xA5u8; 8];
+        let mut decoder = ProgressiveDecoder::new();
+        decode_shared_payload(
+            &mut decoder,
+            1,
+            SHARED_WIDTH,
+            true,
+            whole_shared_rect(),
+            vec![first_tile(0, 0, 0, &data)],
+        );
+        let tiles = decode_shared_payload(
+            &mut decoder,
+            1,
+            SHARED_WIDTH,
+            false,
+            whole_shared_rect(),
+            vec![upgrade_tile_at_quality(0, 0, 0xFF, &[], &raw)],
+        );
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].pass, Some(TilePass::Upgrade { quality: 0xFF }));
+    }
+
+    #[test]
+    fn decoded_partial_upgrade_reports_its_quality() {
+        let data = fixture_component(0, 0, 0);
+        let raw = [0xA5u8; 8];
+        let mut decoder = ProgressiveDecoder::new();
+        decode_shared_payload(
+            &mut decoder,
+            1,
+            SHARED_WIDTH,
+            true,
+            whole_shared_rect(),
+            vec![first_tile(0, 0, 0, &data)],
+        );
+        let tiles = decode_shared_payload(
+            &mut decoder,
+            1,
+            SHARED_WIDTH,
+            false,
+            whole_shared_rect(),
+            vec![upgrade_tile(0, 0, &raw)],
+        );
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].pass, Some(TilePass::Upgrade { quality: 1 }));
+        assert!(!TilePass::Upgrade { quality: 1 }.is_final());
+    }
+
+    #[test]
+    fn skipped_upgrade_yields_no_decoded_tile() {
+        let raw = [0xA5u8; 8];
+        let tiles = decode_shared_payload(
+            &mut ProgressiveDecoder::new(),
+            1,
+            SHARED_WIDTH,
+            true,
+            whole_shared_rect(),
+            vec![upgrade_tile(0, 0, &raw)],
+        );
+        assert!(tiles.is_empty());
+    }
+
+    #[test]
+    fn clip_coverage_repaint_has_no_pass() {
+        let data = fixture_component(0, 0, 0);
+        let mut decoder = ProgressiveDecoder::new();
+        decoder.begin_frame();
+        let first = decode_shared_payload(
+            &mut decoder,
+            1,
+            SHARED_WIDTH,
+            true,
+            whole_shared_rect(),
+            vec![first_tile(0, 0, 0, &data)],
+        );
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].pass, Some(TilePass::First { quality: 0 }));
+
+        let repaint = decode_shared_payload(
+            &mut decoder,
+            1,
+            SHARED_WIDTH,
+            false,
+            vec![rect(8, 0, 32, 64)],
+            Vec::new(),
+        );
+        decoder.end_frame();
+        assert_eq!(repaint.len(), 1);
+        assert_eq!((repaint[0].x_idx, repaint[0].y_idx), (0, 0));
+        assert_eq!(repaint[0].pass, None);
+    }
+
+    #[test]
+    fn region_clipping_a_tile_decoded_earlier_in_the_frame_reports_no_pass() {
+        let data = fixture_component(0, 0, 0);
+        let mut decoder = ProgressiveDecoder::new();
+        decoder.begin_frame();
+        decode_shared_payload(
+            &mut decoder,
+            1,
+            SHARED_WIDTH,
+            true,
+            vec![rect(64, 0, 64, 64)],
+            vec![first_tile(0, 0, 0, &data)],
+        );
+        let second = decode_shared_payload(
+            &mut decoder,
+            2,
+            SHARED_WIDTH,
+            true,
+            whole_shared_rect(),
+            vec![first_tile(1, 0, 0, &data)],
+        );
+        decoder.end_frame();
+        let passes: Vec<_> = second.iter().map(|t| ((t.x_idx, t.y_idx), t.pass)).collect();
+        assert_eq!(
+            passes,
+            vec![((0, 0), None), ((1, 0), Some(TilePass::First { quality: 0 }))]
+        );
+    }
+
+    /// Mixed tile kinds in batched REGIONs carry the same `pass`, in the same order, as the
+    /// serial path.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_region_decode_reports_the_same_passes_as_serial() {
+        use ironrdp_pdu::codecs::rfx::progressive::{ProgressiveTile, TileSimple};
+
+        fn passes(decoder: &mut ProgressiveDecoder) -> Vec<Vec<Option<TilePass>>> {
+            let first_data = fixture_component(0, 0, 0);
+            let raw = [0xA5u8; 8];
+            let simple_data = encode_full_quality_component(0);
+            let simple = |x_idx| {
+                ProgressiveTile::Simple(TileSimple {
+                    quant_idx_y: 0,
+                    quant_idx_cb: 0,
+                    quant_idx_cr: 0,
+                    x_idx,
+                    y_idx: 1,
+                    flags: 0,
+                    y_data: &simple_data,
+                    cb_data: &simple_data,
+                    cr_data: &simple_data,
+                    tail_data: &[],
+                })
+            };
+            let payloads = [
+                (0..4u16).map(|x| first_tile(x, 0, 0, &first_data)).collect::<Vec<_>>(),
+                vec![
+                    first_tile_at_quality(4, 0, 0xFF, 0, &first_data),
+                    upgrade_tile(0, 0, &raw),
+                    upgrade_tile_at_quality(1, 0, 0xFF, &[], &raw),
+                    simple(2),
+                    simple(3),
+                    upgrade_tile(6, 0, &raw),
+                ],
+            ];
+            payloads
+                .into_iter()
+                .map(|tiles| {
+                    decoder
+                        .decode_bitmap(
+                            FIXTURE_SURFACE,
+                            FIXTURE_CONTEXT,
+                            FIXTURE_WIDTH,
+                            FIXTURE_HEIGHT,
+                            &fixture_stream(true, whole_surface_rect(), tiles),
+                        )
+                        .expect("payload decodes")
+                        .iter()
+                        .map(|tile| tile.pass)
+                        .collect()
+                })
+                .collect()
+        }
+
+        let mut serial = ProgressiveDecoder::new();
+        serial.set_parallel_min_tiles(usize::MAX);
+        let expected = passes(&mut serial);
+        assert_eq!(
+            expected[0],
+            vec![Some(TilePass::First { quality: 0 }); 4],
+            "first payload"
+        );
+        assert_eq!(
+            expected[1],
+            vec![
+                Some(TilePass::Upgrade { quality: 1 }),
+                Some(TilePass::Upgrade { quality: 0xFF }),
+                Some(TilePass::Simple),
+                Some(TilePass::Simple),
+                Some(TilePass::First { quality: 0xFF }),
+            ],
+            "second payload, the skipped upgrade of tile 6 absent"
+        );
+
+        let mut parallel = ProgressiveDecoder::new();
+        parallel.set_parallel_min_tiles(2);
+        assert_eq!(passes(&mut parallel), expected);
     }
 }
